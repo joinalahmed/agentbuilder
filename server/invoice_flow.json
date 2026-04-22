@@ -1,0 +1,218 @@
+{
+  "agent_id": "ag_invoice_001",
+  "name": "Invoice Approval Agent",
+  "description": "Processes vendor invoices: extracts data, validates against PO, checks budget, routes for approval or auto-approves, posts to ERP, notifies finance team.",
+  "nodes": [
+    {
+      "id": "n1_trigger",
+      "type": "trigger.http",
+      "config": {}
+    },
+    {
+      "id": "n2_extract",
+      "type": "doc.pdf_parser",
+      "config": {
+        "input_map": { "files": "{{state.input.invoice_files}}" },
+        "extract": ["vendor_name", "invoice_number", "total_amount", "line_items", "due_date"],
+        "mock_response": {
+          "vendor_name":    "Acme Supplies Ltd",
+          "invoice_number": "INV-2025-0042",
+          "total_amount":   12500.00,
+          "line_items": [
+            { "description": "Cloud infra Q1", "amount": 8000.00 },
+            { "description": "Support contract", "amount": 4500.00 }
+          ],
+          "due_date": "2025-04-30"
+        }
+      }
+    },
+    {
+      "id": "n3_po_lookup",
+      "type": "data.rest_api",
+      "config": {
+        "service": "po_system",
+        "input_map": {
+          "vendor_name":    "{{state.n2_extract.output.vendor_name}}",
+          "invoice_number": "{{state.n2_extract.output.invoice_number}}"
+        },
+        "mock_response": {
+          "po_number":    "PO-2025-0018",
+          "po_amount":    15000.00,
+          "vendor_id":    "VND_0042",
+          "status":       "open",
+          "remaining":    15000.00
+        }
+      }
+    },
+    {
+      "id": "n4_budget_check",
+      "type": "data.rest_api",
+      "config": {
+        "service": "budget_system",
+        "input_map": {
+          "department":    "{{state.input.department}}",
+          "amount":        "{{state.n2_extract.output.total_amount}}"
+        },
+        "mock_response": {
+          "budget_remaining": 45000.00,
+          "budget_total":     100000.00,
+          "within_budget":    true,
+          "requires_cfo":     false
+        }
+      }
+    },
+    {
+      "id": "n5_validator",
+      "type": "llm.bedrock",
+      "config": {
+        "model_id": "apac.anthropic.claude-3-haiku-20240307-v1:0",
+        "prompt_template": "tmpl_invoice_validate",
+        "input_map": {
+          "vendor_name":       "{{state.n2_extract.output.vendor_name}}",
+          "invoice_number":    "{{state.n2_extract.output.invoice_number}}",
+          "invoice_amount":    "{{state.n2_extract.output.total_amount}}",
+          "po_number":         "{{state.n3_po_lookup.output.po_number}}",
+          "po_amount":         "{{state.n3_po_lookup.output.po_amount}}",
+          "po_remaining":      "{{state.n3_po_lookup.output.remaining}}",
+          "within_budget":     "{{state.n4_budget_check.output.within_budget}}",
+          "budget_remaining":  "{{state.n4_budget_check.output.budget_remaining}}"
+        }
+      }
+    },
+    {
+      "id": "n6_router",
+      "type": "flow.router",
+      "config": {
+        "branch_on": "{{state.n5_validator.output.decision}}",
+        "conditions": [
+          { "if": "decision == 'auto_approve'", "goto": "n7a_post_erp" },
+          { "if": "decision == 'needs_approval'", "goto": "n7b_approval" },
+          { "if": "decision == 'reject'", "goto": "n7c_reject" }
+        ],
+        "default_goto": "n7b_approval"
+      }
+    },
+    {
+      "id": "n7a_post_erp",
+      "type": "data.rest_api",
+      "config": {
+        "service": "erp_system",
+        "input_map": {
+          "invoice_number": "{{state.n2_extract.output.invoice_number}}",
+          "vendor_id":      "{{state.n3_po_lookup.output.vendor_id}}",
+          "amount":         "{{state.n2_extract.output.total_amount}}",
+          "po_number":      "{{state.n3_po_lookup.output.po_number}}"
+        },
+        "mock_response": {
+          "erp_id":  "ERP_TXN_7741",
+          "status":  "posted",
+          "payment_due": "2025-04-30"
+        }
+      }
+    },
+    {
+      "id": "n7b_approval",
+      "type": "flow.human_in_loop",
+      "config": {
+        "input_map": {
+          "id":             "{{state.n2_extract.output.invoice_number}}",
+          "vendor":         "{{state.n2_extract.output.vendor_name}}",
+          "amount":         "{{state.n2_extract.output.total_amount}}",
+          "issues":         "{{state.n5_validator.output.issues}}",
+          "recommendation": "{{state.n5_validator.output.recommendation}}"
+        },
+        "mock_decision": {
+          "approved":    true,
+          "approver_id": "FINANCE_MGR_01",
+          "notes":       "Approved — matches Q1 budget allocation"
+        }
+      }
+    },
+    {
+      "id": "n7c_reject",
+      "type": "data.rest_api",
+      "config": {
+        "service": "vendor_portal",
+        "input_map": {
+          "invoice_number": "{{state.n2_extract.output.invoice_number}}",
+          "vendor_id":      "{{state.n3_po_lookup.output.vendor_id}}",
+          "reason":         "{{state.n5_validator.output.rejection_reason}}"
+        },
+        "mock_response": {
+          "notification_sent": true,
+          "status":            "rejected"
+        }
+      }
+    },
+    {
+      "id": "n8_store",
+      "type": "data.db_write",
+      "config": {
+        "table": "invoice_log",
+        "input_map": {
+          "invoice_number": "{{state.n2_extract.output.invoice_number}}",
+          "vendor":         "{{state.n2_extract.output.vendor_name}}",
+          "amount":         "{{state.n2_extract.output.total_amount}}",
+          "decision":       "{{state.n5_validator.output.decision}}",
+          "branch":         "{{state.n6_router.branch}}"
+        }
+      }
+    },
+    {
+      "id": "n9_notify",
+      "type": "mcp.slack",
+      "config": {
+        "tool": "post_message",
+        "input_map": {
+          "channel": "#finance-ops",
+          "text":    "Invoice {{state.n2_extract.output.invoice_number}} from {{state.n2_extract.output.vendor_name}} — {{state.n5_validator.output.decision}}"
+        }
+      }
+    }
+  ],
+  "edges": [
+    { "from": "n1_trigger",  "to": "n2_extract" },
+    { "from": "n2_extract",  "to": "n3_po_lookup" },
+    { "from": "n3_po_lookup","to": "n4_budget_check" },
+    { "from": "n4_budget_check", "to": "n5_validator" },
+    { "from": "n5_validator","to": "n6_router" },
+    { "from": "n6_router",   "to": "n7a_post_erp",  "condition": "auto_approve" },
+    { "from": "n6_router",   "to": "n7b_approval",  "condition": "needs_approval" },
+    { "from": "n6_router",   "to": "n7c_reject",    "condition": "reject" },
+    { "from": "n7a_post_erp","to": "n8_store" },
+    { "from": "n7b_approval","to": "n8_store" },
+    { "from": "n7c_reject",  "to": "n8_store" },
+    { "from": "n8_store",    "to": "n9_notify" }
+  ],
+  "prompt_templates": {
+    "tmpl_invoice_validate": "You are a finance controller reviewing a vendor invoice for approval.\n\nInvoice details:\n  Vendor       : {vendor_name}\n  Invoice #    : {invoice_number}\n  Amount       : ${invoice_amount}\n\nPurchase Order:\n  PO #         : {po_number}\n  PO amount    : ${po_amount}\n  PO remaining : ${po_remaining}\n\nBudget:\n  Within budget : {within_budget}\n  Remaining     : ${budget_remaining}\n\nDecide whether to: auto_approve (amount within PO and budget, no issues), needs_approval (minor discrepancies or amount over $10k), or reject (amount exceeds PO, duplicate, or fraud risk).\n\nRespond ONLY with a valid JSON object:\n{{\"decision\": \"auto_approve|needs_approval|reject\", \"confidence\": 0.0-1.0, \"issues\": [\"issue1\"], \"recommendation\": \"brief action\", \"rejection_reason\": \"only if reject\"}}"
+  },
+  "test_scenarios": {
+    "auto_approve": {
+      "department":     "engineering",
+      "invoice_files":  ["s3://invoices/INV-2025-0042.pdf"]
+    },
+    "needs_approval": {
+      "department":     "marketing",
+      "invoice_files":  ["s3://invoices/INV-2025-0099.pdf"]
+    },
+    "reject": {
+      "department":     "hr",
+      "invoice_files":  ["s3://invoices/INV-2025-0077.pdf"]
+    }
+  },
+  "mock_llm_responses": {
+    "auto_approve": [
+      "{\"decision\": \"auto_approve\", \"confidence\": 0.97, \"issues\": [], \"recommendation\": \"Invoice matches PO and is within budget. Post to ERP immediately.\", \"rejection_reason\": \"\"}"
+    ],
+    "needs_approval": [
+      "{\"decision\": \"needs_approval\", \"confidence\": 0.88, \"issues\": [\"Amount exceeds $10k threshold\", \"First invoice from this vendor\"], \"recommendation\": \"Route to finance manager for sign-off.\", \"rejection_reason\": \"\"}"
+    ],
+    "reject": [
+      "{\"decision\": \"reject\", \"confidence\": 0.94, \"issues\": [\"Invoice amount $18500 exceeds PO remaining $3200\", \"Possible duplicate of INV-2025-0031\"], \"recommendation\": \"Reject and notify vendor.\", \"rejection_reason\": \"Invoice amount exceeds remaining PO balance by $15300\"}"
+    ],
+    "default": [
+      "{\"decision\": \"needs_approval\", \"confidence\": 0.75, \"issues\": [\"Manual review required\"], \"recommendation\": \"Route for approval.\", \"rejection_reason\": \"\"}"
+    ]
+  }
+}

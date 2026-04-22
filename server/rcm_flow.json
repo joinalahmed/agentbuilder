@@ -1,0 +1,309 @@
+{
+  "agent_id": "ag_rcm_001",
+  "name": "RCM Claims Processing Agent",
+  "description": "Processes medical claims end-to-end: doc parsing, EHR fetch, eligibility, coding validation, routing, and notification.",
+  "nodes": [
+    {
+      "id": "n1_trigger",
+      "type": "trigger.http",
+      "config": {}
+    },
+    {
+      "id": "n2_docs",
+      "type": "doc.pdf_parser",
+      "config": {
+        "input_map": {
+          "files": "{{state.input.docs}}"
+        },
+        "extract": [
+          "cpt_codes",
+          "icd10_codes",
+          "service_date",
+          "rendering_provider",
+          "billed_amount"
+        ],
+        "mock_response": {
+          "cpt_codes": [
+            "99213",
+            "93000"
+          ],
+          "icd10_codes": [
+            "I10",
+            "Z00.00"
+          ],
+          "service_date": "2025-03-12",
+          "rendering_provider": "NPI_1234567",
+          "billed_amount": 485.0
+        }
+      }
+    },
+    {
+      "id": "n3_ehr",
+      "type": "data.rest_api",
+      "config": {
+        "mock": true,
+        "service": "ehr",
+        "input_map": {
+          "patient_id": "{{state.input.patient_id}}"
+        },
+        "mock_response": {
+          "member_id": "BCBS_M_77201",
+          "diagnoses": [
+            "I10",
+            "Z00.00"
+          ],
+          "auth_codes": [
+            "99213"
+          ],
+          "provider_npi": "NPI_1234567"
+        }
+      }
+    },
+    {
+      "id": "n4_eligibility",
+      "type": "data.rest_api",
+      "config": {
+        "mock": true,
+        "service": "eligibility",
+        "input_map": {
+          "member_id": "{{state.n3_ehr.output.member_id}}",
+          "payer_id": "{{state.input.payer_id}}",
+          "service_date": "{{state.n2_docs.output.service_date}}"
+        },
+        "mock_response": {
+          "active": true,
+          "plan": "PPO Gold",
+          "deductible_met": true,
+          "copay": 30.0,
+          "prior_auth_req": false,
+          "cpt_covered": [
+            "99213",
+            "93000"
+          ]
+        }
+      }
+    },
+    {
+      "id": "n5_coding",
+      "type": "llm.bedrock",
+      "config": {
+        "model_id": "apac.anthropic.claude-3-haiku-20240307-v1:0",
+        "prompt_template": "tmpl_coding_validate",
+        "input_map": {
+          "cpt_codes": "{{state.n2_docs.output.cpt_codes}}",
+          "icd10_codes": "{{state.n2_docs.output.icd10_codes}}",
+          "ehr_diagnoses": "{{state.n3_ehr.output.diagnoses}}",
+          "auth_codes": "{{state.n3_ehr.output.auth_codes}}",
+          "covered_codes": "{{state.n4_eligibility.output.cpt_covered}}"
+        },
+        "output_schema": {
+          "status": "clean|needs_fix|denial",
+          "confidence": "float",
+          "issues": "list",
+          "recommendation": "string"
+        }
+      }
+    },
+    {
+      "id": "n6_router",
+      "type": "flow.router",
+      "config": {
+        "input_map": {
+          "status": "{{state.n5_coding.output.status}}"
+        },
+        "conditions": [
+          {
+            "if": "status == 'clean'",
+            "goto": "n7a_submit"
+          },
+          {
+            "if": "status == 'needs_fix'",
+            "goto": "n7b_human_review"
+          },
+          {
+            "if": "status == 'denial'",
+            "goto": "n7c_appeal"
+          }
+        ]
+      }
+    },
+    {
+      "id": "n7a_submit",
+      "type": "data.rest_api",
+      "config": {
+        "mock": true,
+        "service": "payer_submit",
+        "input_map": {
+          "claim_id": "{{state.input.claim_id}}",
+          "cpt_codes": "{{state.n2_docs.output.cpt_codes}}",
+          "billed": "{{state.n2_docs.output.billed_amount}}"
+        },
+        "mock_response": {
+          "submission_id": "SUB_MOCK_001",
+          "status": "accepted",
+          "expected_pay": 388.0
+        }
+      }
+    },
+    {
+      "id": "n7b_human_review",
+      "type": "flow.human_in_loop",
+      "config": {
+        "input_map": {
+          "claim_id": "{{state.input.claim_id}}",
+          "issues": "{{state.n5_coding.output.issues}}",
+          "recommendation": "{{state.n5_coding.output.recommendation}}",
+          "original_codes": "{{state.n2_docs.output.cpt_codes}}"
+        },
+        "mock_decision": {
+          "action": "remove_93000",
+          "resubmit": true,
+          "coder_id": "CODER_22"
+        }
+      }
+    },
+    {
+      "id": "n7c_appeal",
+      "type": "llm.bedrock",
+      "config": {
+        "model_id": "apac.anthropic.claude-3-haiku-20240307-v1:0",
+        "prompt_template": "tmpl_appeal_writer",
+        "input_map": {
+          "claim_id": "{{state.input.claim_id}}",
+          "issues": "{{state.n5_coding.output.issues}}",
+          "patient_id": "{{state.input.patient_id}}"
+        },
+        "output_schema": {
+          "appeal_letter": "string",
+          "priority": "string"
+        }
+      }
+    },
+    {
+      "id": "n9_audit",
+      "type": "data.db_write",
+      "config": {
+        "mock": true,
+        "table": "claim_audit_log",
+        "input_map": {
+          "claim_id": "{{state.input.claim_id}}",
+          "branch_taken": "{{state.n6_router.branch}}",
+          "coding_issues": "{{state.n5_coding.output.issues}}"
+        }
+      }
+    },
+    {
+      "id": "n10_notify",
+      "type": "mcp.slack",
+      "config": {
+        "mock": true,
+        "tool": "post_message",
+        "input_map": {
+          "channel": "#billing-ops",
+          "claim_id": "{{state.input.claim_id}}",
+          "branch": "{{state.n6_router.branch}}",
+          "recommendation": "{{state.n5_coding.output.recommendation}}"
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "n1_trigger",
+      "to": "n2_docs"
+    },
+    {
+      "from": "n2_docs",
+      "to": "n3_ehr"
+    },
+    {
+      "from": "n3_ehr",
+      "to": "n4_eligibility"
+    },
+    {
+      "from": "n4_eligibility",
+      "to": "n5_coding"
+    },
+    {
+      "from": "n5_coding",
+      "to": "n6_router"
+    },
+    {
+      "from": "n6_router",
+      "to": "n7a_submit",
+      "condition": "clean"
+    },
+    {
+      "from": "n6_router",
+      "to": "n7b_human_review",
+      "condition": "needs_fix"
+    },
+    {
+      "from": "n6_router",
+      "to": "n7c_appeal",
+      "condition": "denial"
+    },
+    {
+      "from": "n7a_submit",
+      "to": "n9_audit"
+    },
+    {
+      "from": "n7b_human_review",
+      "to": "n9_audit"
+    },
+    {
+      "from": "n7c_appeal",
+      "to": "n9_audit"
+    },
+    {
+      "from": "n9_audit",
+      "to": "n10_notify"
+    }
+  ],
+  "prompt_templates": {
+    "tmpl_coding_validate": "You are a medical billing coding expert. Analyze the following claim and validate the CPT/ICD-10 coding.\n\nCPT codes billed: {cpt_codes}\nICD-10 diagnoses billed: {icd10_codes}\nEHR confirmed diagnoses: {ehr_diagnoses}\nPre-authorized CPT codes: {auth_codes}\nPayer-covered CPT codes: {covered_codes}\n\nCheck for: unbundling issues, codes not in auth list, diagnosis-procedure mismatches, and payer coverage gaps.\n\nRespond ONLY with a valid JSON object (no markdown, no explanation) with this exact structure:\n{{\"status\": \"clean|needs_fix|denial\", \"confidence\": 0.0-1.0, \"issues\": [\"issue1\", \"issue2\"], \"recommendation\": \"brief action recommendation\"}}",
+    "tmpl_appeal_writer": "You are a medical billing appeals specialist. Write a professional denial appeal letter.\n\nClaim ID: {claim_id}\nPatient ID: {patient_id}\nDenial reasons: {issues}\n\nWrite a concise, professional appeal letter citing medical necessity.\n\nRespond ONLY with a valid JSON object (no markdown) with this exact structure:\n{{\"appeal_letter\": \"the full appeal letter text here\", \"priority\": \"urgent|standard\"}}"
+  },
+  "test_scenarios": {
+    "needs_fix": {
+      "claim_id": "CLM_8821",
+      "patient_id": "PT_4492",
+      "payer_id": "BCBS_TX",
+      "docs": [
+        "s3://claims/CLM_8821_eob.pdf",
+        "s3://claims/CLM_8821_superbill.pdf"
+      ]
+    },
+    "clean": {
+      "claim_id": "CLM_9001",
+      "patient_id": "PT_1100",
+      "payer_id": "UHC_CA",
+      "docs": [
+        "s3://claims/CLM_9001_superbill.pdf"
+      ]
+    },
+    "denial": {
+      "claim_id": "CLM_7733",
+      "patient_id": "PT_8844",
+      "payer_id": "AETNA_NY",
+      "docs": [
+        "s3://claims/CLM_7733_eob.pdf"
+      ]
+    }
+  },
+  "mock_llm_responses": {
+    "needs_fix": [
+      "{\"status\": \"needs_fix\", \"confidence\": 0.91, \"issues\": [\"CPT 93000 not in auth_codes\", \"Unbundling concern: 99213+93000\"], \"recommendation\": \"Remove 93000 or obtain retro-auth. Submit 99213 separately.\"}"
+    ],
+    "clean": [
+      "{\"status\": \"clean\", \"confidence\": 0.98, \"issues\": [], \"recommendation\": \"All CPT codes match diagnoses and auth list. Submit immediately.\"}"
+    ],
+    "denial": [
+      "{\"status\": \"denial\", \"confidence\": 0.87, \"issues\": [\"Procedure not covered under plan\", \"Missing prior auth\"], \"recommendation\": \"File appeal with medical necessity documentation.\"}",
+      "{\"appeal_letter\": \"Dear AETNA Claims Review,\\n\\nWe formally appeal denial of claim CLM_7733 for patient PT_8844. The procedure was medically necessary per attached clinical notes. We request reconsideration per the enclosed physician letter.\\n\\nSincerely,\\nBilling Department\", \"priority\": \"urgent\"}"
+    ],
+    "default": [
+      "{\"status\": \"clean\", \"confidence\": 0.95, \"issues\": [], \"recommendation\": \"Looks good.\"}"
+    ]
+  }
+}
